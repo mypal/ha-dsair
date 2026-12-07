@@ -132,6 +132,38 @@
       },
       "month_power": {
         "name": "Current Month Power"
+      },
+      "temp_upper": {
+        "name": "Temperature upper limit"
+      },
+      "temp_lower": {
+        "name": "Temperature lower limit"
+      },
+      "humidity_upper": {
+        "name": "Humidity upper limit"
+      },
+      "humidity_lower": {
+        "name": "Humidity lower limit"
+      },
+      "pm25_upper": {
+        "name": "PM2.5 upper limit"
+      },
+      "pm25_lower": {
+        "name": "PM2.5 lower limit"
+      },
+      "co2_upper": {
+        "name": "CO2 upper limit"
+      },
+      "co2_lower": {
+        "name": "CO2 lower limit"
+      },
+      "hcho": {
+        "name": "Formaldehyde"
+      }
+    },
+    "binary_sensor": {
+      "switch_on_off": {
+        "name": "Running state"
       }
     }
   },

@@ -69,8 +69,89 @@ SENSOR_DESCRIPTORS = {
     ),
     "hcho": DsSensorEntityDescription(
         key="hcho",
-        name="HCHO",
+        translation_key="hcho",
         native_unit_of_measurement=UnitOfDensity.MILLIGRAMS_PER_CUBIC_METER,
         value_fn=lambda x: x / 100,
+    ),
+}
+
+
+# 阈值（告警上下限）只读传感器描述符
+# 换算系数 scale：0.1 = 原始值/10（温度、湿度），1 = 原值（PM2.5、CO2、VOC），
+#                 10 = 原始值*10（TVOC），0.01 = 原始值/100（甲醛）
+# 32767 表示该阈值未在设备端设置
+def _threshold_fn(scale: float):
+    def fn(x):
+        if x == 32767:
+            return None
+        return x * scale
+
+    return fn
+
+
+SENSOR_THRESHOLD_DESCRIPTORS = {
+    "temp_upper": DsSensorEntityDescription(
+        key="temp_upper",
+        translation_key="temp_upper",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=None,
+        value_fn=_threshold_fn(0.1),
+    ),
+    "temp_lower": DsSensorEntityDescription(
+        key="temp_lower",
+        translation_key="temp_lower",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=None,
+        value_fn=_threshold_fn(0.1),
+    ),
+    "humidity_upper": DsSensorEntityDescription(
+        key="humidity_upper",
+        translation_key="humidity_upper",
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=SensorDeviceClass.HUMIDITY,
+        state_class=None,
+        value_fn=_threshold_fn(0.1),
+    ),
+    "humidity_lower": DsSensorEntityDescription(
+        key="humidity_lower",
+        translation_key="humidity_lower",
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=SensorDeviceClass.HUMIDITY,
+        state_class=None,
+        value_fn=_threshold_fn(0.1),
+    ),
+    "pm25_upper": DsSensorEntityDescription(
+        key="pm25_upper",
+        translation_key="pm25_upper",
+        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
+        device_class=SensorDeviceClass.PM25,
+        state_class=None,
+        value_fn=_threshold_fn(1),
+    ),
+    "pm25_lower": DsSensorEntityDescription(
+        key="pm25_lower",
+        translation_key="pm25_lower",
+        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
+        device_class=SensorDeviceClass.PM25,
+        state_class=None,
+        value_fn=_threshold_fn(1),
+    ),
+    "co2_upper": DsSensorEntityDescription(
+        key="co2_upper",
+        translation_key="co2_upper",
+        native_unit_of_measurement=UnitOfRatio.PARTS_PER_MILLION,
+        device_class=SensorDeviceClass.CO2,
+        state_class=None,
+        value_fn=_threshold_fn(1),
+    ),
+    "co2_lower": DsSensorEntityDescription(
+        key="co2_lower",
+        translation_key="co2_lower",
+        native_unit_of_measurement=UnitOfRatio.PARTS_PER_MILLION,
+        device_class=SensorDeviceClass.CO2,
+        state_class=None,
+        value_fn=_threshold_fn(1),
     ),
 }
