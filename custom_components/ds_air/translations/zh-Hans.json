@@ -132,6 +132,38 @@
       },
       "month_power": {
         "name": "当月累计用电"
+      },
+      "temp_upper": {
+        "name": "温度上限"
+      },
+      "temp_lower": {
+        "name": "温度下限"
+      },
+      "humidity_upper": {
+        "name": "湿度上限"
+      },
+      "humidity_lower": {
+        "name": "湿度下限"
+      },
+      "pm25_upper": {
+        "name": "PM2.5 上限"
+      },
+      "pm25_lower": {
+        "name": "PM2.5 下限"
+      },
+      "co2_upper": {
+        "name": "CO₂ 上限"
+      },
+      "co2_lower": {
+        "name": "CO₂ 下限"
+      },
+      "hcho": {
+        "name": "甲醛"
+      }
+    },
+    "binary_sensor": {
+      "switch_on_off": {
+        "name": "运行状态"
       }
     }
   },

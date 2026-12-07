@@ -21,7 +21,7 @@ from .const import (
     SMALL_VAM_SENSOR_TYPES,
 )
 from .coordinator import DsAirPowerCoordinator
-from .descriptions import SENSOR_DESCRIPTORS, DsSensorEntityDescription
+from .descriptions import SENSOR_DESCRIPTORS, SENSOR_THRESHOLD_DESCRIPTORS, DsSensorEntityDescription
 from .ds_air_service import UNINITIALIZED_VALUE, Sensor, Service, Ventilation, VentilationStatus
 from .ds_air_service.dao import build_sensor_device_name
 from .ds_air_service.display import display
@@ -69,10 +69,15 @@ async def async_setup_entry(
     entities = []
     for device in service.get_sensors():
         for key in SENSOR_DESCRIPTORS:
-            if config_entry.data.get(key):
+            if config_entry.data.get(key) or key == "hcho":
                 entities.append(
                     DsSensor(service, device, SENSOR_DESCRIPTORS.get(key))
                 )
+        # 阈值（告警上下限）只读传感器
+        for key in SENSOR_THRESHOLD_DESCRIPTORS:
+            entities.append(
+                DsSensor(service, device, SENSOR_THRESHOLD_DESCRIPTORS.get(key))
+            )
     # 新风传感器
     for vent in service.get_ventilations():
         if vent.is_small_vam:
