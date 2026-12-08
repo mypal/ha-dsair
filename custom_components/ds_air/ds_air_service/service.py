@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import logging
 import socket
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 import time
 
 from .config import Config
@@ -24,6 +24,7 @@ from .dao import (
 )
 from .decoder import BaseResult, decoder
 from .display import display
+from .dw import DWCollector, DWControlParam, DWQueryParam
 from .param import (
     AirConControlParam,
     AirConQueryStatusParam,
@@ -253,6 +254,8 @@ class Service:
         self._sensor_hook: list[(str, Callable)] = []
         self._vent_hook: list[(Ventilation, Callable)] = []
         self._hd_hook: list[(HD, Callable)] = []
+        self._dws: list[DWCollector] | None = None
+        self._dw_hook: list[(DWCollector, Callable)] = []
         self._heartbeat_thread = None
         self._sensors: list[Sensor] = []
         self._scan_interval: int = 5
@@ -298,6 +301,7 @@ class Service:
             self._assign_aliases(self._bathrooms)
             self._assign_aliases(self._ventilations)
             self._assign_aliases(self._hds)
+            self._init_dws(deadline)
             self._ready = True
         except Exception:
             self.destroy()
@@ -316,6 +320,8 @@ class Service:
         self._bathrooms = None
         self._ventilations = None
         self._hds = None
+        self._dws = None
+        self._dw_hook = []
         self._none_stat_dev_cnt = 0
         self._status_hook = []
         self._sensor_hook = []
@@ -390,6 +396,27 @@ class Service:
     def register_hd_hook(self, device: HD, hook: Callable):
         """注册HD设备状态钩子"""
         self._hd_hook.append((device, hook))
+
+    def get_dws(self) -> list[DWCollector]:
+        """获取支持分集水器（单房间地暖）的线控器"""
+        if self._dws is None:
+            return []
+        return self._dws
+
+    def dw_control(
+        self,
+        dw: DWCollector,
+        switch: int | None = None,
+        temperature: float | None = None,
+    ) -> None:
+        """控制单房间地暖；网关会推送变化，5 秒后再查一次兜底"""
+        self.send_msg(DWControlParam(dw.room_id, switch, temperature))
+        timer = Timer(5, self._query_dws)
+        timer.daemon = True
+        timer.start()
+
+    def register_dw_hook(self, device: DWCollector, hook: Callable):
+        self._dw_hook.append((device, hook))
 
     # ----split line---- above for component, below for inner call
 
@@ -494,6 +521,8 @@ class Service:
                 p = HDQueryStatusParam()
                 p.device = hd
                 self.send_msg(p)
+        if self._dws:
+            self.send_msg(DWQueryParam())
         p = Sensor2InfoParam()
         self.send_msg(p)
 
@@ -584,3 +613,61 @@ class Service:
                 except Exception as e:
                     _log("hd hook error!!")
                     _log(str(e))
+
+    # 分集水器（单房间地暖）相关方法
+
+    def _init_dws(self, deadline: float | None) -> None:
+        """启动时查询一次；网关不支持或没回应时就当没有"""
+        try:
+            self.send_msg(DWQueryParam())
+        except Exception as e:  # noqa: BLE001
+            _log(f"DW query failed: {e}")
+            self._dws = []
+            return
+        end = time.monotonic() + 5
+        if deadline is not None:
+            end = min(end, deadline)
+        while self._dws is None and time.monotonic() < end:
+            time.sleep(0.2)
+        if self._dws is None:
+            _log("no DW collector response")
+            self._dws = []
+            return
+        for dw in self._dws:
+            for room in self._rooms or []:
+                if dw.room_id == room.id:
+                    dw.alias = room.alias
+            if not dw.alias:
+                dw.alias = f"房间{dw.room_id}"
+
+    def _query_dws(self) -> None:
+        try:
+            self.send_msg(DWQueryParam())
+        except Exception as e:  # noqa: BLE001
+            _log(f"DW re-query failed: {e}")
+
+    def set_dw_status(self, items: list[dict], full: bool = False) -> None:
+        if self._dws is None:
+            if not full or self._config is None:
+                return
+            dws = []
+            for item in items:
+                if item.get("manifold") != 1:
+                    continue
+                dw = DWCollector(self._config.gateway_id, item["room"])
+                dw.apply(item)
+                dws.append(dw)
+            self._dws = dws
+            return
+        for item in items:
+            for dw in self._dws:
+                if dw.room_id != item.get("room"):
+                    continue
+                dw.apply(item)
+                for device, func in self._dw_hook:
+                    if device is dw:
+                        try:
+                            func()
+                        except Exception as e:  # noqa: BLE001
+                            _log("dw hook error!!")
+                            _log(str(e))

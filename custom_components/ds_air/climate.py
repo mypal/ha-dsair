@@ -52,6 +52,7 @@ from .const import (
 from .ds_air_service import AirCon, AirConStatus, EnumControl, Service, display
 from .ds_air_service.ctrl_enum import EnumFanDirection, EnumFanVolume
 from .ds_air_service.dao import build_aircon_device_name
+from .dw_climate import DsFloorHeating
 
 _SUPPORT_FLAGS = (
     ClimateEntityFeature.TARGET_TEMPERATURE
@@ -81,6 +82,8 @@ async def async_setup_entry(
     service: Service = hass.data[DOMAIN][entry.entry_id]
     climates = [DsAir(service, aircon) for aircon in service.get_aircons()]
     async_add_entities(climates)
+    # 单房间地暖（线控器分集水器），见 dw_climate.py
+    async_add_entities([DsFloorHeating(service, dw) for dw in service.get_dws()])
     link = entry.options.get("link")
     climate_by_unique_id = {climate.unique_id: climate for climate in climates}
     sensor_temp_map: dict[str, list[DsAir]] = {}

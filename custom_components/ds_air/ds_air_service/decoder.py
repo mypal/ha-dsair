@@ -32,6 +32,7 @@ from .dao import (
     get_device_by_aircon,
     get_device_by_vent,
 )
+from .dw import dw_result_factory
 from .param import (
     AirConCapabilityQueryParam,
     AirConQueryStatusParam,
@@ -167,6 +168,11 @@ def result_factory(data: tuple, config: Config):
             result = HDControlOtherResult(cnt, device)
         else:
             result = UnknownResult(cnt, device, cmd_type)
+    elif dev_id == EnumDevice.REMOTE_CONTROL.value[1]:
+        # 线控器上的分集水器（单房间地暖），协议见 dw.py
+        result = dw_result_factory(cnt, cmd_type)
+        if result is None:
+            result = UnknownResult(cnt, EnumDevice.REMOTE_CONTROL, cmd_type)
     else:
         """ignore other device"""
         result = UnknownResult(cnt, EnumDevice.SYSTEM, cmd_type)
