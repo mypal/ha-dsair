@@ -76,12 +76,19 @@ class SocketClient:
         if self._recv_thread is not None:
             self._recv_thread.terminate()
             self._recv_thread = None
-        if self._s is not None:
+        self._disconnect()
+
+    def _disconnect(self):
+        sock, self._s = self._s, None
+        if sock is not None:
             try:
-                self._s.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._s = None
+            try:
+                sock.close()
+            except OSError:
+                _LOGGER.debug("Socket already closed", exc_info=True)
 
     def _raise_if_expired(self, deadline: float | None, action: str) -> None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -94,59 +101,56 @@ class SocketClient:
             return CONNECT_RETRY_INTERVAL_SECONDS
         return min(CONNECT_RETRY_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic()))
 
-    def do_connect(self, deadline: float | None = None):
+    def do_connect(self, deadline: float | None = None, *, reconnecting=False):
         self._raise_if_expired(deadline, "connecting")
-        self._s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        timeout = SOCKET_TIMEOUT_SECONDS
-        if deadline is not None:
-            timeout = min(timeout, max(0.001, deadline - time.monotonic()))
-        self._s.settimeout(timeout)
+        # Keep the candidate private until connect and re-subscription succeed.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            self._s.connect((self._host, self._port))
-        except OSError as exc:
-            _log("connected error")
-            _log(str(exc))
+            timeout = SOCKET_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, max(0.001, deadline - time.monotonic()))
+            sock.settimeout(timeout)
+            sock.connect((self._host, self._port))
+            if reconnecting:
+                sock.sendall(HandShakeParam().to_string(self._config))
+            sock.settimeout(None)
+        except OSError:
+            _LOGGER.debug("Gateway connection failed", exc_info=True)
             try:
-                self._s.close()
+                sock.close()
             except OSError:
                 pass
-            self._s = None
             return False
-        else:
-            # 该超时只用于建立连接阶段，不能残留到 RecvThread 中常驻的 recv()：
-            # 网关只在状态变化时推送，空闲间隔会远超该超时，否则 recv() 会超时抛错，
-            # 进而静默重连（且不重新握手），导致此后再也收不到状态推送。
-            self._s.settimeout(None)
-            _log("connected")
-            return True
+        self._s = sock
+        if reconnecting and not self._ready:
+            self._disconnect()
+            return False
+        return True
 
     def send(self, p: Param, deadline: float | None = None):
         data = p.to_string(self._config)
         with self._locker:
+            self._raise_if_expired(deadline, "sending")
+            sock = self._s
+            if sock is None or not self._ready:
+                raise ConnectionError("Gateway disconnected")
             _log("send hex: 0x" + data.hex())
-            _log("\033[31msend:\033[0m")
-            _log(display(p))
-            done = False
-            while not done:
-                self._raise_if_expired(deadline, "sending")
+            try:
+                sock.sendall(data)
+            except OSError as exc:
+                # Wake recv; only that thread may replace the live socket.
                 try:
-                    self._s.sendall(data)
-                    done = True
-                except Exception:
-                    time.sleep(self._retry_sleep(deadline))
-                    self.do_connect(deadline)
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                if deadline is not None:
+                    raise TimeoutError("Initial gateway handshake failed") from exc
+                raise
 
     def _reconnect(self) -> None:
-        """断线后重连并重新握手。
-
-        网关只会向完成握手的连接推送状态变化，因此重连后必须重新发送握手，
-        否则墙板等设备上的状态变化不会再同步到 HA（只能依赖周期轮询）。
-        本方法仅由 RecvThread 调用，调用时未持有发送锁，故可安全调用 send()。
-        """
-        while self._ready and not self.do_connect():
-            time.sleep(self._retry_sleep(None))
-        if self._ready:
-            self.send(HandShakeParam())
+        self._disconnect()
+        while self._ready and not self.do_connect(reconnecting=True):
+            time.sleep(CONNECT_RETRY_INTERVAL_SECONDS)
 
     def recv(self) -> list[BaseResult]:
         res = []
@@ -226,13 +230,12 @@ class HeartBeatThread(Thread):
         while self._running:
             try:
                 self.service.send_msg(HeartbeatParam())
-            except Exception as exc:
-                _log(f"heartbeat send failed (ignored, will retry): {exc}")
-            cnt += 1
-            if cnt == self.service.get_scan_interval():
-                _log("poll_status")
-                cnt = 0
-                self.service.poll_status()
+                cnt += 1
+                if cnt >= self.service.get_scan_interval():
+                    cnt = 0
+                    self.service.poll_status()
+            except Exception:
+                _LOGGER.warning("Heartbeat or poll failed", exc_info=True)
 
             if self._stop_event.wait(60):
                 return
@@ -255,6 +258,7 @@ class Service:
         self._hd_hook: list[(HD, Callable)] = []
         self._heartbeat_thread = None
         self._sensors: list[Sensor] = []
+        self.last_sensor_reply = time.monotonic()
         self._scan_interval: int = 5
         self.state_change_listener: Callable[[], None] | None = None
         self._config: Config = None
@@ -454,6 +458,7 @@ class Service:
         for new_sensor in sensors:
             for sensor in self._sensors:
                 if sensor.unique_id == new_sensor.unique_id:
+                    self.last_sensor_reply = time.monotonic()
                     for attr in STATUS_ATTR:
                         setattr(sensor, attr, getattr(new_sensor, attr))
                     break
@@ -464,6 +469,20 @@ class Service:
                         func(new_sensor)
                     except Exception as e:
                         _log(str(e))
+
+    def recovery_reason(self, now: float) -> str | None:
+        client = self._socket_client
+        if not self._ready or client is None:
+            return None
+        if not client._recv_thread.is_alive():
+            return "receiver stopped"
+        if not self._heartbeat_thread.is_alive():
+            return "heartbeat stopped"
+        # Allow three polling cycles. Identical readings count as replies.
+        timeout = max(900, 180 * self._scan_interval)
+        if self._sensors and now - self.last_sensor_reply >= timeout:
+            return "sensor replies overdue"
+        return None
 
     def poll_status(self):
         for i in self._new_aircons:
