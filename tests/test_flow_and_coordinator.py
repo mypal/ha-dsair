@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 from typing import Any
@@ -114,7 +114,7 @@ ha_helpers_event.async_track_time_change = MagicMock()
 
 
 class MockDataUpdateCoordinator:
-    def __init__(self, hass, logger, name=None, update_interval=None):
+    def __init__(self, hass, logger, config_entry=None, name=None, update_interval=None):
         self.hass = hass
         self.logger = logger
         self.name = name
@@ -388,10 +388,68 @@ class FlowAndCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         m_sensor.entity_id = "sensor.jin_zhi_kong_qi_dang_yue_lei_ji_yong_dian"
         m_sensor.hass = MagicMock()
         await m_sensor.async_added_to_hass()
-        coord.set_month_statistic_id.assert_called_with(
-            "sensor.jin_zhi_kong_qi_dang_yue_lei_ji_yong_dian"
-        )
+        # 绑定的是外部统计，而不是传感器自己的 entity_id
+        coord.set_month_statistic_id.assert_called_with("ds_air:power_68293_daily")
         m_sensor.hass.async_create_task.assert_called_once()
+        coord.async_import_month_statistics.assert_called_once()
+        self.assertEqual(
+            coord.async_import_month_statistics.call_args.kwargs["statistic_id"],
+            "ds_air:power_68293_daily",
+        )
+
+    async def test_import_month_statistics_uses_external_statistic(self):
+        hass = MagicMock()
+        hass.config.path.return_value = "/tmp/ds_air_cert"
+        hass.config.time_zone = "Asia/Shanghai"
+        entry = MagicMock()
+        entry.data = {
+            "username": "13800000000",
+            "password": "pwd",
+            "home_id": 68293,
+            "home_name": "测试家庭",
+        }
+        coord = coordinator.DsAirPowerCoordinator(hass, entry)
+        coord.hass = hass
+        coord._async_get_base_sum_before = AsyncMock(return_value=10.0)
+
+        recorder_models = types.ModuleType("homeassistant.components.recorder.models")
+        recorder_models.StatisticData = dict
+        recorder_models.StatisticMetaData = dict
+        recorder_statistics = types.ModuleType("homeassistant.components.recorder.statistics")
+        recorder_statistics.async_add_external_statistics = MagicMock()
+        recorder_statistics.async_import_statistics = MagicMock()
+        ha_util = types.ModuleType("homeassistant.util")
+        ha_util.__path__ = []
+        ha_util_dt = types.ModuleType("homeassistant.util.dt")
+        ha_util_dt.get_time_zone = lambda name: timezone(timedelta(hours=8))
+        ha_util.dt = ha_util_dt
+        fake_modules = {
+            "homeassistant.components.recorder": types.ModuleType("homeassistant.components.recorder"),
+            "homeassistant.components.recorder.models": recorder_models,
+            "homeassistant.components.recorder.statistics": recorder_statistics,
+            "homeassistant.util": ha_util,
+            "homeassistant.util.dt": ha_util_dt,
+        }
+
+        statistic_id = coordinator.power_statistic_id(68293)
+        self.assertEqual(statistic_id, "ds_air:power_68293_daily")
+        with patch.dict(sys.modules, fake_modules):
+            await coord.async_import_month_statistics(
+                2026, 10, {"consumptions": [0.84, 1.16, 0.5]}, statistic_id=statistic_id
+            )
+
+        recorder_statistics.async_import_statistics.assert_not_called()
+        recorder_statistics.async_add_external_statistics.assert_called_once()
+        _, metadata, rows = recorder_statistics.async_add_external_statistics.call_args.args
+        # 外部统计要求 source 与 statistic_id 冒号前的部分一致
+        self.assertEqual(metadata["source"], "ds_air")
+        self.assertEqual(metadata["statistic_id"], "ds_air:power_68293_daily")
+        self.assertEqual(metadata["unit_of_measurement"], "kWh")
+        self.assertTrue(metadata["has_sum"])
+        self.assertEqual([row["state"] for row in rows], [0.84, 1.16, 0.5])
+        self.assertEqual([row["sum"] for row in rows], [10.84, 12.0, 12.5])
+        self.assertEqual([row["start"].day for row in rows], [1, 2, 3])
+        self.assertTrue(all(row["start"].hour == 0 for row in rows))
 
     async def test_get_power_data_service(self):
         from custom_components import ds_air

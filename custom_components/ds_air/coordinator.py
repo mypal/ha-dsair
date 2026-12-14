@@ -9,10 +9,20 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import CONF_HOME_ID, CONF_HOME_NAME, CONF_PASSWORD, CONF_TOKEN, CONF_USERNAME
+from .const import CONF_HOME_ID, CONF_HOME_NAME, CONF_PASSWORD, CONF_TOKEN, CONF_USERNAME, DOMAIN
 from .daikin_power import DaikinPowerClient
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def power_statistic_id(home_id: int) -> str:
+    """每日用电导入使用的外部统计 ID（如 ds_air:power_68293_daily）。
+
+    不能直接用传感器自己的 entity_id：当月累计用电传感器是 total_increasing，
+    recorder 每小时会按传感器状态为它编译统计；再往同一个 statistic_id 导入
+    每日数据，两边各算各的 sum，能源面板就会出现负数用电。
+    """
+    return f"{DOMAIN}:power_{home_id}_daily"
 
 
 class DsAirPowerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -48,7 +58,7 @@ class DsAirPowerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_timer: Optional[CALLBACK_TYPE] = None
 
     def set_month_statistic_id(self, statistic_id: str) -> None:
-        """设置用于长期统计导入的实体 ID"""
+        """设置用于长期统计导入的统计 ID（外部统计，见 power_statistic_id）"""
         self.month_statistic_id = statistic_id
 
     def _update_token_threadsafe(self, new_token: str) -> None:
@@ -310,7 +320,9 @@ class DsAirPowerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 StatisticData,
                 StatisticMetaData,
             )
-            from homeassistant.components.recorder.statistics import async_import_statistics
+            from homeassistant.components.recorder.statistics import (
+                async_add_external_statistics,
+            )
             from homeassistant.util import dt as dt_util
         except ImportError:
             _LOGGER.debug("Recorder 组件未就绪，跳过长期统计写入")
@@ -361,15 +373,15 @@ class DsAirPowerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             has_mean=False,
             mean_type=mean_type,
             has_sum=True,
-            name=f"金制空气 ({self.home_name}) 当月累计用电",
-            source="recorder",
+            name=f"金制空气 ({self.home_name}) 每日用电",
+            source=DOMAIN,
             statistic_id=target_stat_id,
             unit_of_measurement="kWh",
             unit_class="energy",
         )
 
         try:
-            async_import_statistics(self.hass, metadata, stats_to_import)
+            async_add_external_statistics(self.hass, metadata, stats_to_import)
             _LOGGER.info(
                 "成功为家庭 %s 导入 %04d年%02d月共 %d 条每日电量数据至长期统计库 (%s)",
                 self.home_id,
