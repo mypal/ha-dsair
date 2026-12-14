@@ -146,11 +146,20 @@ class DsWaterHeater(WaterHeaterEntity):
             if newstatus.warm_lower is not None:
                 curstatus.warm_lower = newstatus.warm_lower
 
-        self.async_write_ha_state()
+        # 本回调在网关 socket 接收线程中执行，不能直接调用 async_write_ha_state
+        # （HA 会抛出 RuntimeError，被 Service.update_hd 吞掉，状态就不刷新了），
+        # 与 climate / fan / select 一样改用线程安全的 schedule_update_ha_state。
+        # 实体尚未加入 HA 时（hass 为 None）跳过，加入后会写入当前状态。
+        if self.hass is not None:
+            self.schedule_update_ha_state()
 
     @property
-    def current_temperature(self) -> float | None:
-        """Return the current temperature."""
+    def target_temperature(self) -> float | None:
+        """Return the heating water setpoint (warm_temperature).
+
+        warm_temperature 是制热设定水温（async_set_temperature 写的就是它），
+        网关不上报实际水温，所以不提供 current_temperature。
+        """
         return self._device_info.status.warm_temperature
 
     @property
