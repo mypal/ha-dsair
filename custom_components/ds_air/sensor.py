@@ -20,7 +20,7 @@ from .const import (
     MANUFACTURER,
     SMALL_VAM_SENSOR_TYPES,
 )
-from .coordinator import DsAirPowerCoordinator
+from .coordinator import DsAirPowerCoordinator, power_statistic_id
 from .descriptions import SENSOR_DESCRIPTORS, DsSensorEntityDescription
 from .ds_air_service import UNINITIALIZED_VALUE, Sensor, Service, Ventilation, VentilationStatus
 from .ds_air_service.dao import build_sensor_device_name
@@ -255,7 +255,9 @@ class DsAirMonthPowerSensor(CoordinatorEntity[DsAirPowerCoordinator], SensorEnti
     async def async_added_to_hass(self) -> None:
         """Handle entity added to hass."""
         await super().async_added_to_hass()
-        self.coordinator.set_month_statistic_id(self.entity_id)
+        # 每日用电导入到独立的外部统计，不写进本传感器自己的统计（见 power_statistic_id）
+        statistic_id = power_statistic_id(self.coordinator.home_id)
+        self.coordinator.set_month_statistic_id(statistic_id)
         if self.coordinator.data:
             from datetime import datetime
             self.hass.async_create_task(
@@ -263,7 +265,7 @@ class DsAirMonthPowerSensor(CoordinatorEntity[DsAirPowerCoordinator], SensorEnti
                     self.coordinator.data.get("year", datetime.now().year),
                     self.coordinator.data.get("month", datetime.now().month),
                     self.coordinator.data,
-                    statistic_id=self.entity_id,
+                    statistic_id=statistic_id,
                 )
             )
 
