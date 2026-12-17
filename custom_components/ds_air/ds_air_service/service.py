@@ -39,7 +39,22 @@ from .param import (
 _LOGGER = logging.getLogger(__name__)
 INIT_TIMEOUT_SECONDS = 60.0
 SOCKET_TIMEOUT_SECONDS = 5.0
+RECV_TIMEOUT_SECONDS = 180.0
 CONNECT_RETRY_INTERVAL_SECONDS = 3.0
+
+
+def _enable_tcp_keepalive(sock: socket.socket) -> None:
+    """Enable OS-level TCP keepalive so silent Wi-Fi drops do not hang sockets."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
 
 
 def _log(s: str):
@@ -59,6 +74,7 @@ class SocketClient:
     ):
         self._host = host
         self._port = port
+        self._service = service
         self._config = config
         self._locker = Lock()
         self._s = None
@@ -76,12 +92,22 @@ class SocketClient:
         if self._recv_thread is not None:
             self._recv_thread.terminate()
             self._recv_thread = None
-        if self._s is not None:
+        self._disconnect()
+
+    def _disconnect(self, *, mark_disconnected: bool = True) -> None:
+        with self._locker:
+            sock, self._s = self._s, None
+        if sock is not None:
             try:
-                self._s.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._s = None
+            try:
+                sock.close()
+            except OSError:
+                _LOGGER.debug("Socket already closed", exc_info=True)
+        if mark_disconnected:
+            self._service._set_connected(False)
 
     def _raise_if_expired(self, deadline: float | None, action: str) -> None:
         if deadline is not None and time.monotonic() >= deadline:
@@ -94,80 +120,122 @@ class SocketClient:
             return CONNECT_RETRY_INTERVAL_SECONDS
         return min(CONNECT_RETRY_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic()))
 
-    def do_connect(self, deadline: float | None = None):
+    def do_connect(self, deadline: float | None = None, *, reconnecting: bool = False):
         self._raise_if_expired(deadline, "connecting")
-        self._s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        timeout = SOCKET_TIMEOUT_SECONDS
-        if deadline is not None:
-            timeout = min(timeout, max(0.001, deadline - time.monotonic()))
-        self._s.settimeout(timeout)
+        # Keep the candidate private until connect and re-handshake succeed so senders never race on an unready socket.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            self._s.connect((self._host, self._port))
+            _enable_tcp_keepalive(sock)
+            timeout = SOCKET_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, max(0.001, deadline - time.monotonic()))
+            sock.settimeout(timeout)
+            sock.connect((self._host, self._port))
+            if reconnecting:
+                sock.sendall(HandShakeParam().to_string(self._config))
+            # Allow 3x the 60s heartbeat interval so normal idle periods never drop while silent Wi-Fi drops still recover.
+            sock.settimeout(RECV_TIMEOUT_SECONDS)
         except OSError as exc:
             _log("connected error")
             _log(str(exc))
             try:
-                self._s.close()
+                sock.close()
             except OSError:
                 pass
-            self._s = None
             return False
-        else:
-            # 该超时只用于建立连接阶段，不能残留到 RecvThread 中常驻的 recv()：
-            # 网关只在状态变化时推送，空闲间隔会远超该超时，否则 recv() 会超时抛错，
-            # 进而静默重连（且不重新握手），导致此后再也收不到状态推送。
-            self._s.settimeout(None)
-            _log("connected")
-            return True
+
+        with self._locker:
+            if reconnecting and not self._ready:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            old_sock = self._s
+            self._s = sock
+        if old_sock is not None:
+            try:
+                old_sock.close()
+            except OSError:
+                pass
+        self._service.last_recv = time.monotonic()
+        self._service._set_connected(True)
+        _log("connected")
+        return True
 
     def send(self, p: Param, deadline: float | None = None):
         data = p.to_string(self._config)
         with self._locker:
+            self._raise_if_expired(deadline, "sending")
+            sock = self._s
+            if sock is None or not self._ready:
+                raise ConnectionError(
+                    f"DS-AIR gateway {self._host}:{self._port} is disconnected"
+                )
             _log("send hex: 0x" + data.hex())
             _log("\033[31msend:\033[0m")
             _log(display(p))
-            done = False
-            while not done:
-                self._raise_if_expired(deadline, "sending")
+            try:
+                sock.sendall(data)
+            except OSError as exc:
+                # Wake RecvThread immediately; only RecvThread owns socket replacement.
                 try:
-                    self._s.sendall(data)
-                    done = True
-                except Exception:
-                    time.sleep(self._retry_sleep(deadline))
-                    self.do_connect(deadline)
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                if deadline is not None:
+                    raise TimeoutError(
+                        f"Initial DS-AIR send to {self._host}:{self._port} failed"
+                    ) from exc
+                raise
 
-    def _reconnect(self) -> None:
+    def _reconnect(self, reason: str) -> None:
         """断线后重连并重新握手。
 
         网关只会向完成握手的连接推送状态变化，因此重连后必须重新发送握手，
-        否则墙板等设备上的状态变化不会再同步到 HA（只能依赖周期轮询）。
-        本方法仅由 RecvThread 调用，调用时未持有发送锁，故可安全调用 send()。
+        否则墙板等设备上的状态变化不会再同步到 HA。仅由 RecvThread 调用。
         """
-        while self._ready and not self.do_connect():
+        _LOGGER.warning(
+            "DS-AIR gateway %s:%s disconnected (%s); reconnecting",
+            self._host,
+            self._port,
+            reason,
+        )
+        self._disconnect()
+        while self._ready and not self.do_connect(reconnecting=True):
             time.sleep(self._retry_sleep(None))
         if self._ready:
-            self.send(HandShakeParam())
+            _LOGGER.info(
+                "Reconnected and re-handshaked with DS-AIR gateway %s:%s",
+                self._host,
+                self._port,
+            )
 
     def recv(self) -> list[BaseResult]:
         res = []
         data = None
 
         while True:
-            try:
-                data = self._s.recv(1024)
-            except Exception:
+            sock = self._s
+            if sock is None:
                 if not self._ready:
                     return []
-                # 真正的连接错误：重连并重新握手
-                self._reconnect()
+                self._reconnect("socket missing")
+                continue
+            try:
+                data = sock.recv(1024)
+            except OSError as exc:
+                if not self._ready:
+                    return []
+                self._reconnect(str(exc) or type(exc).__name__)
                 continue
             if data:
+                self._service.last_recv = time.monotonic()
                 break
-            # recv 返回空字节表示对端已正常关闭连接（不会抛异常）。
-            # 必须重连并重新握手，否则会陷入空读忙循环，且网关不再推送状态。
+            # recv 返回空字节表示对端已关闭连接（不会抛异常），必须重连并重新握手。
             if not self._ready:
                 return []
-            self._reconnect()
+            self._reconnect("peer closed connection")
 
         _log("recv hex: 0x" + data.hex())
         while data:
@@ -226,13 +294,13 @@ class HeartBeatThread(Thread):
         while self._running:
             try:
                 self.service.send_msg(HeartbeatParam())
+                cnt += 1
+                if cnt >= self.service.get_scan_interval():
+                    _log("poll_status")
+                    cnt = 0
+                    self.service.poll_status()
             except Exception as exc:
-                _log(f"heartbeat send failed (ignored, will retry): {exc}")
-            cnt += 1
-            if cnt == self.service.get_scan_interval():
-                _log("poll_status")
-                cnt = 0
-                self.service.poll_status()
+                _LOGGER.warning("DS-AIR heartbeat or poll failed: %s", exc)
 
             if self._stop_event.wait(60):
                 return
@@ -253,6 +321,9 @@ class Service:
         self._sensor_hook: list[(str, Callable)] = []
         self._vent_hook: list[(Ventilation, Callable)] = []
         self._hd_hook: list[(HD, Callable)] = []
+        self._connection_hooks: list[Callable[[bool], None]] = []
+        self._connected: bool = False
+        self.last_recv: float = time.monotonic()
         self._heartbeat_thread = None
         self._sensors: list[Sensor] = []
         self._scan_interval: int = 5
@@ -321,6 +392,8 @@ class Service:
         self._sensor_hook = []
         self._vent_hook = []
         self._hd_hook = []
+        self._connection_hooks = []
+        self._connected = False
         self._sensors = []
         self._ready = False
         self._config = None
@@ -390,6 +463,38 @@ class Service:
     def register_hd_hook(self, device: HD, hook: Callable):
         """注册HD设备状态钩子"""
         self._hd_hook.append((device, hook))
+
+    def register_connection_hook(self, hook: Callable[[bool], None]):
+        self._connection_hooks.append(hook)
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def _set_connected(self, connected: bool) -> None:
+        if self._connected == connected:
+            return
+        self._connected = connected
+        for hook in list(self._connection_hooks):
+            try:
+                hook(connected)
+            except Exception as exc:
+                _log(f"connection hook error: {exc}")
+
+    def recovery_reason(self, now: float) -> str | None:
+        """Return a non-empty reason if background threads died or the gateway stopped replying."""
+        client = self._socket_client
+        if not self._ready or client is None:
+            return None
+        if client._recv_thread is None or not client._recv_thread.is_alive():
+            return "receiver thread stopped"
+        if self._heartbeat_thread is None or not self._heartbeat_thread.is_alive():
+            return "heartbeat thread stopped"
+        # Heartbeats are sent every 60s and echoed by the gateway; allow >= 6 min (or 3 poll cycles) before reload.
+        stale_timeout = max(360, 180 * self._scan_interval)
+        if now - self.last_recv >= stale_timeout:
+            return "gateway silent beyond heartbeat timeout"
+        return None
 
     # ----split line---- above for component, below for inner call
 
@@ -466,11 +571,18 @@ class Service:
                         _log(str(e))
 
     def poll_status(self):
-        for i in self._new_aircons:
-            p = AirConQueryStatusParam()
-            p.target = EnumDevice.NEWAIRCON
-            p.device = i
-            self.send_msg(p)
+        if self._aircons is not None:
+            for i in self._aircons:
+                p = AirConQueryStatusParam()
+                p.target = EnumDevice.AIRCON
+                p.device = i
+                self.send_msg(p)
+        if self._new_aircons is not None:
+            for i in self._new_aircons:
+                p = AirConQueryStatusParam()
+                p.target = EnumDevice.NEWAIRCON
+                p.device = i
+                self.send_msg(p)
         if self._bathrooms is not None:
             for i in self._bathrooms:
                 p = AirConQueryStatusParam()

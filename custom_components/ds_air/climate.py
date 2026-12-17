@@ -148,6 +148,8 @@ class DsAir(ClimateEntity):
         self._link_cur_temp = False
 
         service.register_status_hook(aircon, self._status_change_hook)
+        if hasattr(service, "register_connection_hook"):
+            service.register_connection_hook(self._connection_change_hook)
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self.unique_id)},
@@ -177,6 +179,14 @@ class DsAir(ClimateEntity):
             else:
                 # FIX 或 NO：不支持调速
                 self._attr_fan_modes = []
+
+    @property
+    def available(self) -> bool:
+        return getattr(self.service, "is_connected", True)
+
+    def _connection_change_hook(self, _connected: bool) -> None:
+        if self.hass is not None:
+            self.schedule_update_ha_state()
 
     async def async_added_to_hass(self) -> None:
         if self.linked_temp_entity_id:
