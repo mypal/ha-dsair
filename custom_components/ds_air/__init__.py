@@ -4,7 +4,8 @@ https://www.daikin-china.com.cn/newha/products/4/19/DS-AIR/
 """
 
 import logging
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
@@ -328,6 +329,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _migrate_legacy_sensor_links(hass, entry, service)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(update_listener))
+
+    from homeassistant.helpers.event import async_track_time_interval
+
+    started = time.monotonic()
+
+    async def check_gateway(_now) -> None:
+        if hass.data.get(DOMAIN, {}).get(entry.entry_id) is not service:
+            return
+        now = time.monotonic()
+        if now - started < 180:
+            return
+        reason = service.recovery_reason(now)
+        if reason:
+            _LOGGER.warning("Reloading DS-AIR gateway %s: %s", host, reason)
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    entry.async_on_unload(
+        async_track_time_interval(hass, check_gateway, timedelta(minutes=1))
+    )
 
     return True
 
