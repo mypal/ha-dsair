@@ -51,6 +51,32 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def take_protocol_frames(buffer: bytearray):
+    """Consume complete frames and preserve any incomplete TCP tail."""
+    while buffer:
+        start = buffer.find(b"\x02")
+        if start < 0:
+            buffer.clear()
+            return
+        if start:
+            del buffer[:start]
+        if len(buffer) < 3:
+            return
+        length = int.from_bytes(buffer[1:3], "little")
+        if length and length < 16:
+            del buffer[:1]
+            continue
+        size = length + 4
+        if len(buffer) < size:
+            return
+        if buffer[size - 1] != 3:
+            del buffer[:1]
+            continue
+        packet = bytes(buffer[:size])
+        del buffer[:size]
+        yield packet
+
+
 def decoder(b: bytes, config: Config):
     if b[0] != 2:
         return None, None
@@ -87,7 +113,9 @@ def result_factory(data: tuple, config: Config):
         subbody,
         r5,
     ) = data
-    if dev_id == EnumDevice.SYSTEM.value[1]:
+    if (dev_type, dev_id) == EnumDevice.REMOTE_CONTROL.value and cmd_type in (1, 2, 3):
+        result = RcResult(cnt, cmd_type)
+    elif dev_id == EnumDevice.SYSTEM.value[1]:
         if cmd_type == EnumCmdType.SYS_ACK.value:
             result = AckResult(cnt, EnumDevice.SYSTEM)
         elif cmd_type == EnumCmdType.SYS_CMD_RSP.value:
@@ -343,6 +371,18 @@ class BaseResult(BaseBean):
 
     def do(self, service: Service) -> None:
         """Do nothing"""
+
+
+class RcResult(BaseResult):
+    def __init__(self, cmd_id: int, command: int):
+        super().__init__(cmd_id, EnumDevice.REMOTE_CONTROL, EnumCmdType(command))
+        self._payload = b""
+
+    def load_bytes(self, b: bytes, config: Config):
+        self._payload = b
+
+    def do(self, service: Service):
+        service.rc.receive(self.cmd_id, self.cmd_type.value, self._payload)
 
 
 class HeartbeatResult(BaseResult):

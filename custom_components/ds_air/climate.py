@@ -52,6 +52,7 @@ from .const import (
 from .ds_air_service import AirCon, AirConStatus, EnumControl, Service, display
 from .ds_air_service.ctrl_enum import EnumFanDirection, EnumFanVolume
 from .ds_air_service.dao import build_aircon_device_name
+from .rc_climate import DsAirRoomHeating
 
 _SUPPORT_FLAGS = (
     ClimateEntityFeature.TARGET_TEMPERATURE
@@ -81,6 +82,11 @@ async def async_setup_entry(
     service: Service = hass.data[DOMAIN][entry.entry_id]
     climates = [DsAir(service, aircon) for aircon in service.get_aircons()]
     async_add_entities(climates)
+    room_names = {room.id: room.alias or room.name for room in service.get_rooms() or []}
+    async_add_entities([
+        DsAirRoomHeating(service, entry.entry_id, panel, room_names.get(panel.room_id) or f"Room {panel.room_id}")
+        for panel in service.rc.states()
+    ])
     link = entry.options.get("link")
     climate_by_unique_id = {climate.unique_id: climate for climate in climates}
     sensor_temp_map: dict[str, list[DsAir]] = {}
