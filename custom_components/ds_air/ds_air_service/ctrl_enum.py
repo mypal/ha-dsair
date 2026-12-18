@@ -188,6 +188,7 @@ class EnumDevice(Enum):
     MESHID_RA = (12, 34)
     SECURITY_MONITOR = (8, 49)
     SMART_HCHO = (8, 50)
+    REMOTE_CONTROL = (10, 52)
 
 
 class EnumFanDirection(IntEnum):

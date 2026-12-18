@@ -22,8 +22,9 @@ from .dao import (
     get_device_by_vent,
     UNINITIALIZED_VALUE,
 )
-from .decoder import BaseResult, decoder
+from .decoder import BaseResult, decoder, take_protocol_frames
 from .display import display
+from .rc import RcManager
 from .param import (
     AirConControlParam,
     AirConQueryStatusParam,
@@ -64,6 +65,7 @@ class SocketClient:
         self._s = None
         self._ready = False
         self._recv_thread = None
+        self._rx_buffer = bytearray()
         while not self.do_connect(deadline):
             self._raise_if_expired(deadline, "connecting")
             time.sleep(self._retry_sleep(deadline))
@@ -117,6 +119,7 @@ class SocketClient:
             # 网关只在状态变化时推送，空闲间隔会远超该超时，否则 recv() 会超时抛错，
             # 进而静默重连（且不重新握手），导致此后再也收不到状态推送。
             self._s.settimeout(None)
+            self._rx_buffer.clear()
             _log("connected")
             return True
 
@@ -170,14 +173,16 @@ class SocketClient:
             self._reconnect()
 
         _log("recv hex: 0x" + data.hex())
-        while data:
+        self._rx_buffer.extend(data)
+        # A TCP read may contain an incomplete frame or several coalesced frames.
+        # Preserve incomplete input so an RC snapshot cannot be silently lost.
+        for packet in take_protocol_frames(self._rx_buffer):
             try:
-                r, b = decoder(data, self._config)
-                res.append(r)
-                data = b
+                r, _ = decoder(packet, self._config)
+                if r is not None:
+                    res.append(r)
             except Exception as e:
                 _log(e)
-                data = None
         return res
 
 
@@ -258,6 +263,7 @@ class Service:
         self._scan_interval: int = 5
         self.state_change_listener: Callable[[], None] | None = None
         self._config: Config = None
+        self.rc = RcManager(lambda p, deadline: self._socket_client.send(p, deadline))
 
     def init(
         self,
@@ -273,6 +279,7 @@ class Service:
         try:
             self._scan_interval = scan_interval
             self._config = config
+            self.rc = RcManager(lambda p, deadline: self._socket_client.send(p, deadline))
             self._socket_client = SocketClient(host, port, self, config, deadline)
             self._socket_client.send(HandShakeParam(), deadline)
             self._heartbeat_thread = HeartBeatThread(self)
@@ -299,11 +306,17 @@ class Service:
             self._assign_aliases(self._ventilations)
             self._assign_aliases(self._hds)
             self._ready = True
+            # RC support is optional; a legacy gateway must still initialize.
+            try:
+                self.rc.discover(timeout=3)
+            except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+                _LOGGER.debug("RC discovery unavailable: %s", exc)
         except Exception:
             self.destroy()
             raise
 
     def destroy(self) -> None:
+        self.rc.close()
         if self._heartbeat_thread is not None:
             self._heartbeat_thread.terminate()
             self._heartbeat_thread = None
@@ -466,6 +479,10 @@ class Service:
                         _log(str(e))
 
     def poll_status(self):
+        try:
+            self.rc.poll()
+        except (TimeoutError, OSError, RuntimeError) as exc:
+            _LOGGER.debug("RC poll failed: %s", exc)
         for i in self._new_aircons:
             p = AirConQueryStatusParam()
             p.target = EnumDevice.NEWAIRCON
