@@ -3,6 +3,7 @@
 https://www.daikin-china.com.cn/newha/products/4/19/DS-AIR/
 """
 
+import asyncio
 import logging
 from datetime import datetime
 import voluptuous as vol
@@ -319,10 +320,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     service = Service()
     hass.data[DOMAIN][entry.entry_id] = service
     try:
-        await hass.async_add_executor_job(
-            service.init, host, port, scan_interval, config
+        await asyncio.wait_for(
+            hass.async_add_executor_job(
+                service.init, host, port, scan_interval, config
+            ),
+            timeout=30,
         )
-    except TimeoutError as exc:
+    except (asyncio.TimeoutError, TimeoutError) as exc:
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise ConfigEntryNotReady(str(exc)) from exc
     _migrate_legacy_sensor_links(hass, entry, service)
